@@ -141,3 +141,7 @@ a KACU 1 folder:
 ```sh
 kacu init --vault OLD-FOLDER --workspace WORKSPACE --archive NAME.tar.enc --list LIST.txt --added FOLDER --iter 300000 -y
 ```
+
+## Licence
+
+AGPL-3.0-only, see [LICENSE](LICENSE).
