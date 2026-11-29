@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -66,6 +67,8 @@ func (v vault) status() (Status, error) {
 		s.ArchiveChanged = fi.ModTime().Format(time.RFC3339)
 	}
 	switch {
+	case !hasArchive && fileExists(v.prevPath()):
+		s.State, s.Next = "missing", v.lostArchive().Error()
 	case !hasArchive && s.Files == 0:
 		s.State, s.Next = "new", "kacu add FILE -y, then kacu lock -y"
 	case !hasArchive && s.Present == s.Files:
@@ -106,6 +109,16 @@ func (v vault) backupState() string {
 	return "differs: kacu backup -y"
 }
 
+func listName(raw string) (string, bool, error) {
+	line := strings.TrimSuffix(raw, "\r")
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", false, nil
+	}
+	name, err := cleanMember(strings.ReplaceAll(line, `\`, "/"))
+	return name, true, err
+}
+
 func (v vault) readList() ([]string, error) {
 	data, err := os.ReadFile(v.listPath())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -117,38 +130,36 @@ func (v vault) readList() ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	for i, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		name, err := cleanMember(strings.ReplaceAll(line, `\`, "/"))
+		name, ok, err := listName(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%s line %d: %w", v.listPath(), i+1, err)
 		}
-		if !seen[name] {
+		if ok && !seen[name] {
 			seen[name] = true
 			out = append(out, name)
 		}
 	}
+	if err := sameOnWindows(out); err != nil {
+		return nil, fmt.Errorf("%s: %w", v.listPath(), err)
+	}
 	return out, nil
 }
 
-// writeList writes the names, keeping the file's own line ending; the old
-// list stays beside it until the new one is in place.
-func (v vault) writeList(names []string) error {
+// rawList is the list file as it is, and the line end it uses.
+func (v vault) rawList() (string, string, error) {
+	data, err := os.ReadFile(v.listPath())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", "", err
+	}
 	nl := "\n"
-	if old, err := os.ReadFile(v.listPath()); err == nil && bytes.Contains(old, []byte("\r\n")) {
-		nl = "\r\n"
-	} else if err != nil && runtime.GOOS == "windows" {
+	if bytes.Contains(data, []byte("\r\n")) || (len(data) == 0 && runtime.GOOS == "windows") {
 		nl = "\r\n"
 	}
-	text := strings.Join(names, nl)
-	if text != "" {
-		text += nl
-	}
-	return writeAtomic(v.listPath(), []byte(text))
+	return string(data), nl, nil
 }
 
+// addToList adds the names it lacks at the end; comments, blank lines and
+// the order the person gave stay as they are.
 func (v vault) addToList(names []string) error {
 	have, err := v.readList()
 	if err != nil {
@@ -158,16 +169,80 @@ func (v vault) addToList(names []string) error {
 	for _, n := range have {
 		in[n] = true
 	}
-	changed := false
+	var add []string
 	for _, n := range names {
 		if !in[n] {
-			have, in[n], changed = append(have, n), true, true
+			in[n] = true
+			add = append(add, n)
 		}
 	}
-	if !changed {
+	if len(add) == 0 {
 		return nil
 	}
-	return v.writeList(have)
+	raw, nl, err := v.rawList()
+	if err != nil {
+		return err
+	}
+	if raw != "" && !strings.HasSuffix(raw, "\n") {
+		raw += nl
+	}
+	return writeAtomic(v.listPath(), []byte(raw+strings.Join(add, nl)+nl))
+}
+
+// dropFromList takes the lines naming name out, and nothing else.
+func (v vault) dropFromList(name string) error {
+	raw, _, err := v.rawList()
+	if err != nil {
+		return err
+	}
+	var keep []string
+	for _, line := range strings.SplitAfter(raw, "\n") {
+		if n, ok, _ := listName(strings.TrimSuffix(line, "\n")); ok && n == name {
+			continue
+		}
+		keep = append(keep, line)
+	}
+	return writeAtomic(v.listPath(), []byte(strings.Join(keep, "")))
+}
+
+// safePlain is where name lives in the workspace. A folder on the way that
+// is a link or a junction is refused, so nothing is written, read or
+// removed outside the workspace; so is a file there that is not plain.
+func (v vault) safePlain(name string) (string, error) {
+	cur := v.workspace()
+	parts := strings.Split(name, "/")
+	for _, part := range parts[:len(parts)-1] {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !fi.IsDir() || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return "", fmt.Errorf("%s is a link, a junction or not a folder; KACU does not follow it out of the workspace", cur)
+		}
+	}
+	full := v.plainPath(name)
+	if fi, err := os.Lstat(full); err == nil && !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a plain file (a folder or a link)", full)
+	}
+	return full, nil
+}
+
+// removeEmptyParents takes away the folders a locked file leaves empty, up
+// to the workspace, so their names do not stay visible either.
+func (v vault) removeEmptyParents(name string) {
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		if os.Remove(v.plainPath(dir)) != nil {
+			return
+		}
+	}
+}
+
+func (v vault) lostArchive() error {
+	return fmt.Errorf("the archive %s is missing but its previous version %s is there: rename it back before anything else", v.archivePath(), v.prevPath())
 }
 
 // open decrypts the archive. KACU 1 handed openssl the password with a
@@ -176,6 +251,9 @@ func (v vault) addToList(names []string) error {
 // write uses the password alone.
 func (v vault) open(password string) (entries []entry, legacy bool, err error) {
 	data, err := os.ReadFile(v.archivePath())
+	if errors.Is(err, fs.ErrNotExist) && fileExists(v.prevPath()) {
+		return nil, false, v.lostArchive()
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -213,11 +291,11 @@ func (v vault) seal(entries []entry, password string) error {
 		return err
 	}
 	ap := v.archivePath()
-	part := ap + ".part"
-	if err := writeFileSync(part, enc); err != nil {
+	tmp, err := writeTemp(ap, enc)
+	if err != nil {
 		return err
 	}
-	back, err := os.ReadFile(part)
+	back, err := os.ReadFile(tmp)
 	if err == nil {
 		var p []byte
 		if p, err = decrypt(back, password, v.c.Iterations); err == nil {
@@ -227,28 +305,33 @@ func (v vault) seal(entries []entry, password string) error {
 			}
 		}
 	}
+	if err == nil {
+		err = beforeReplace()
+	}
 	if err != nil {
-		os.Remove(part)
-		return fmt.Errorf("the new archive did not read back the same, nothing changed: %w", err)
+		os.Remove(tmp)
+		return fmt.Errorf("the new archive was not put in place, nothing changed: %w", err)
 	}
-	if fileExists(ap) {
-		if err := os.Remove(v.prevPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			os.Remove(part)
+	// The archive before is copied to .prev, then the new one is renamed over
+	// it in one step: at no moment is there no archive.
+	if old, err := os.ReadFile(ap); err == nil {
+		if err := writeAtomic(v.prevPath(), old); err != nil {
+			os.Remove(tmp)
 			return err
 		}
-		if err := renameRetry(ap, v.prevPath()); err != nil {
-			os.Remove(part)
-			return err
-		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		os.Remove(tmp)
+		return err
 	}
-	if err := renameRetry(part, ap); err != nil {
-		if fileExists(v.prevPath()) && !fileExists(ap) {
-			renameRetry(v.prevPath(), ap)
-		}
+	if err := renameRetry(tmp, ap); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return v.writeRecovery()
 }
+
+// beforeReplace is a test's way to fail a write at its last step.
+var beforeReplace = func() error { return nil }
 
 func sameEntries(want, got []entry) error {
 	if len(want) != len(got) {
@@ -324,31 +407,37 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-func writeFileSync(p string, data []byte) error {
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+// writeTemp writes data into a new file of its own beside p (never one
+// that exists: a file of the vault's may be called NAME.part) and returns
+// its name.
+func writeTemp(p string, data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".kacu-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	name := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	return f.Close()
+	if err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // writeAtomic writes beside the file, then renames over it.
 func writeAtomic(p string, data []byte) error {
-	part := p + ".part"
-	if err := writeFileSync(part, data); err != nil {
-		os.Remove(part)
+	tmp, err := writeTemp(p, data)
+	if err != nil {
 		return err
 	}
-	if err := renameRetry(part, p); err != nil {
-		os.Remove(part)
+	if err := renameRetry(tmp, p); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return nil

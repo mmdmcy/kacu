@@ -48,15 +48,52 @@ func cleanMember(name string) (string, error) {
 			return bad("a control character")
 		}
 	}
+	if strings.ContainsAny(n, `<>"|?*`) {
+		return bad(`one of < > " | ? *, which Windows does not allow in a name`)
+	}
 	for _, part := range strings.Split(n, "/") {
 		if part == "" || part == "." || part == ".." {
 			return bad("a folder part that is empty, . or ..")
+		}
+		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+			return bad("a part ending in a dot or a space, which Windows drops")
+		}
+		dev, _, _ := strings.Cut(strings.ToUpper(part), ".")
+		if reservedName(strings.TrimRight(dev, " ")) {
+			return bad("a device name Windows reserves (CON, NUL, COM1 and the like)")
 		}
 	}
 	if n == manifestName {
 		return bad("the name of KACU's own manifest")
 	}
 	return path.Clean(n), nil
+}
+
+func reservedName(s string) bool {
+	switch s {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(s) == 4 && (strings.HasPrefix(s, "COM") || strings.HasPrefix(s, "LPT")) && s[3] >= '1' && s[3] <= '9' {
+		return true
+	}
+	return false
+}
+
+// fold is a name as Windows compares it: Foo.txt and foo.txt are one file
+// there, so a vault never holds both.
+func fold(name string) string { return strings.ToLower(name) }
+
+// sameOnWindows says which two names would be one file on Windows.
+func sameOnWindows(names []string) error {
+	seen := map[string]string{}
+	for _, n := range names {
+		if other, ok := seen[fold(n)]; ok && other != n {
+			return fmt.Errorf("%s and %s would be the same file on Windows; rename one", other, n)
+		}
+		seen[fold(n)] = n
+	}
+	return nil
 }
 
 func packTar(entries []entry) ([]byte, error) {
@@ -135,12 +172,23 @@ func unpackTar(data []byte) ([]entry, bool, error) {
 			out = append(out, e)
 		}
 	}
+	if err := sameOnWindows(entryNamesOf(out)); err != nil {
+		return nil, found, fmt.Errorf("the archive holds two names for one file: %w", err)
+	}
 	if found {
 		if err := checkManifest(manifest, out); err != nil {
 			return nil, true, err
 		}
 	}
 	return out, found, nil
+}
+
+func entryNamesOf(entries []entry) []string {
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Name
+	}
+	return out
 }
 
 func checkManifest(manifest []byte, entries []entry) error {

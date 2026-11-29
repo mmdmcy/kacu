@@ -13,9 +13,10 @@ KACU itself is gone, any computer with OpenSSL still opens it.
   password by PBKDF2-SHA256 (600,000 rounds by default). There is no KACU
   format to get locked into.
 - Every write is checked before it counts. The new archive is decrypted again
-  and compared file by file before it replaces the old one. The archive before
-  stays as `ARCHIVE.prev`, and a manifest inside (`KACU-MANIFEST.sha256`)
-  catches a damaged or altered file when the vault is opened.
+  and compared file by file, then renamed over the old one in one step, so
+  there is never a moment without an archive. The archive before stays as
+  `ARCHIVE.prev`, and a manifest inside (`KACU-MANIFEST.sha256`) catches a
+  damaged or altered file when the vault is opened.
 - A change shows its plan first. Without `-y` nothing happens (exit 3), and
   `-n` only shows the plan. Every command answers in JSON with `-o json`.
 
@@ -57,6 +58,14 @@ For `passwd` that is the current password, then the new one twice.
 | `vault.tar.enc` | The encrypted archive (`archive`) |
 | `list.txt` | The files in the vault, relative to the workspace (`list`), one per line |
 | `RECOVERY.txt` | How to open the archive with OpenSSL alone |
+
+The vault folder, the archive and the list live outside the workspace, so a
+lock can never mistake them for plain files; `kacu init` refuses otherwise.
+Names in the vault are refused when Windows could not hold them: two names
+that differ only in case, a trailing dot or space, `< > " | ? *`, or a
+device name such as `CON` or `NUL`. That keeps a vault made on Linux
+openable on Windows. A folder in the workspace that is a link or a junction
+is never followed.
 
 `added` is the folder inside the workspace (`kacu-added` by default) that
 `kacu add` puts files under. A file `add`s as `kacu-added/NAME` and a folder

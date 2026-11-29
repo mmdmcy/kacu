@@ -56,7 +56,19 @@ func loadConfig(dir string) (config, error) {
 			return c, fmt.Errorf("%s: archive and list may not be empty", configName)
 		}
 	}
-	return c, nil
+	return c, c.checkPlaces()
+}
+
+// checkPlaces: the vault's own files may not be in its workspace, or a lock
+// could take the archive for a plain file and remove it.
+func (c config) checkPlaces() error {
+	ws := c.path(c.Workspace)
+	for _, p := range []string{c.Dir, c.path(c.Archive), c.path(c.List)} {
+		if within(p, ws) {
+			return fmt.Errorf("%s is inside the workspace %s; the vault's folder, archive and list must be outside it", p, ws)
+		}
+	}
+	return nil
 }
 
 func parseConfig(text string, c *config) error {

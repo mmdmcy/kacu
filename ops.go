@@ -88,6 +88,9 @@ func (v vault) lockPlan() (result, error) {
 	if err != nil {
 		return r, err
 	}
+	if !fileExists(v.archivePath()) && fileExists(v.prevPath()) {
+		return r, v.lostArchive()
+	}
 	if len(plain) == 0 {
 		if fileExists(v.archivePath()) {
 			return r, errors.New("nothing to lock: no file of the vault is plain in the workspace (it is closed)")
@@ -95,7 +98,11 @@ func (v vault) lockPlan() (result, error) {
 		return r, errors.New("nothing to lock: the vault is empty (kacu add FILE -y first)")
 	}
 	for _, n := range plain {
-		if err := lockable(v.plainPath(n)); err != nil {
+		p, err := v.safePlain(n)
+		if err != nil {
+			return r, err
+		}
+		if err := lockable(p); err != nil {
 			return r, err
 		}
 	}
@@ -161,7 +168,10 @@ func (v vault) lock(ask askFunc) (result, error) {
 		}
 	}
 	for _, n := range plain {
-		p := v.plainPath(n)
+		p, err := v.safePlain(n)
+		if err != nil {
+			return r, err
+		}
 		fi, err := os.Stat(p)
 		if err != nil {
 			return r, err
@@ -180,9 +190,10 @@ func (v vault) lock(ask askFunc) (result, error) {
 	for _, n := range plain {
 		if err := os.Remove(v.plainPath(n)); err != nil {
 			left = append(left, n)
+			continue
 		}
+		v.removeEmptyParents(n)
 	}
-	os.Remove(v.plainPath(v.c.Added)) // only when empty
 	if err := v.addToList(entryNames(entries)); err != nil {
 		return r, err
 	}
@@ -239,7 +250,10 @@ func (v vault) unlock(ask askFunc) (result, error) {
 	}
 	var differ []string
 	for _, e := range entries {
-		p := v.plainPath(e.Name)
+		p, err := v.safePlain(e.Name)
+		if err != nil {
+			return r, err
+		}
 		have, err := os.ReadFile(p)
 		if err == nil {
 			if (entry{Data: have}).sum() != e.sum() {
@@ -348,12 +362,20 @@ func (v vault) collect(paths []string) ([]addItem, []string, error) {
 	}
 	seen := map[string]int{}
 	for i, it := range items {
-		if j, ok := seen[it.Name]; ok {
+		if j, ok := seen[fold(it.Name)]; ok {
 			return nil, nil, fmt.Errorf("%s and %s would both be %s in the vault; rename one", items[j].source, it.source, it.Name)
 		}
-		seen[it.Name] = i
+		seen[fold(it.Name)] = i
 	}
 	return items, skipped, nil
+}
+
+func itemEntries(items []addItem) []entry {
+	out := make([]entry, len(items))
+	for i, it := range items {
+		out[i] = it.entry
+	}
+	return out
 }
 
 func within(p, dir string) bool {
@@ -418,6 +440,21 @@ func (v vault) add(paths []string, ask askFunc) (result, error) {
 	into, _ := v.addIntoArchive()
 	r.Files = nil
 	var already []string
+	listed, err := v.readList()
+	if err != nil {
+		return r, err
+	}
+	// A file already in the workspace under the name, listed or not, decides
+	// what the next lock stores; it must be the same.
+	for _, it := range items {
+		p, err := v.safePlain(it.Name)
+		if err != nil {
+			return r, err
+		}
+		if have, err := os.ReadFile(p); err == nil && (entry{Data: have}).sum() != it.sum() {
+			return r, fmt.Errorf("%s is in the vault's workspace already with other content; rename %s first", it.Name, it.source)
+		}
+	}
 	if into {
 		password, old, legacy, err := v.currentPassword(ask)
 		if errors.Is(err, errBadPassword) {
@@ -429,6 +466,9 @@ func (v vault) add(paths []string, ask askFunc) (result, error) {
 		all := map[string]entry{}
 		for _, e := range old {
 			all[e.Name] = e
+		}
+		if err := sameOnWindows(append(append(entryNames(old), listed...), entryNamesOf(itemEntries(items))...)); err != nil {
+			return r, err
 		}
 		for _, it := range items {
 			if have, ok := all[it.Name]; ok {
@@ -455,10 +495,8 @@ func (v vault) add(paths []string, ask askFunc) (result, error) {
 			r.Backup, r.Notes = v.backupAfter(r.Notes)
 		}
 	} else {
-		for _, it := range items {
-			if have, err := os.ReadFile(v.plainPath(it.Name)); err == nil && (entry{Data: have}).sum() != it.sum() {
-				return r, fmt.Errorf("%s is in the vault's workspace already with other content; rename %s first", it.Name, it.source)
-			}
+		if err := sameOnWindows(append(listed, entryNamesOf(itemEntries(items))...)); err != nil {
+			return r, err
 		}
 		var names []string
 		for _, it := range items {
@@ -575,17 +613,7 @@ func (v vault) remove(name string, ask askFunc) (result, error) {
 	if err := v.seal(keep, password); err != nil {
 		return r, err
 	}
-	names, err := v.readList()
-	if err != nil {
-		return r, err
-	}
-	var left []string
-	for _, n := range names {
-		if n != clean {
-			left = append(left, n)
-		}
-	}
-	if err := v.writeList(left); err != nil {
+	if err := v.dropFromList(clean); err != nil {
 		return r, err
 	}
 	r.Done = true
@@ -681,8 +709,11 @@ func initVault(o options) (result, error) {
 	if _, err := cleanMember(c.Added); err != nil {
 		return r, fmt.Errorf("--added: %w", err)
 	}
+	if err := c.checkPlaces(); err != nil {
+		return r, err
+	}
 	r.Summary = fmt.Sprintf("make the vault %s: workspace %s, archive %s", dir, c.Workspace, c.path(c.Archive))
-	if !o.yes {
+	if !o.yes || o.plan {
 		return r, nil
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

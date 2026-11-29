@@ -16,6 +16,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Vault = [System.IO.Path]::GetFullPath($Vault)
+# A trailing \ would escape the closing quote in the shortcut's arguments.
+if ($Vault.Length -gt 3) { $Vault = $Vault.TrimEnd('\') }
 
 if (-not $Kacu) {
   $beside = Join-Path $PSScriptRoot "kacu.exe"
@@ -85,8 +87,10 @@ function Run-Kacu([string[]]$Words, [string[]]$Passwords) {
     $p.StandardInput.BaseStream.Flush()
   }
   $p.StandardInput.Close()
+  # Both streams are read at once, so a long error output cannot stall it.
+  $errTask = $p.StandardError.ReadToEndAsync()
   $out = $p.StandardOutput.ReadToEnd()
-  $err = $p.StandardError.ReadToEnd()
+  $err = $errTask.Result
   $p.WaitForExit()
   try { $answer = $out | ConvertFrom-Json }
   catch { $answer = [pscustomobject]@{ exit = $p.ExitCode; error = ("kacu.exe gave no answer: " + $err + $out) } }
@@ -212,7 +216,7 @@ function Refresh-State {
   $btnLock.Visible = $script:state -in @("open", "partly-open")
   if ($script:state -eq "partly-open") { $btnLock.Location = New-Object System.Drawing.Point(222, 272) } else { $btnLock.Location = New-Object System.Drawing.Point(18, 272) }
   $btnGet.Visible = $script:state -eq "closed"
-  $btnAdd.Visible = $script:state -in @("closed", "open", "new", "missing")
+  $btnAdd.Visible = $script:state -in @("closed", "open", "new", "missing", "partly-open")
 }
 
 function Passwords-For-Write {

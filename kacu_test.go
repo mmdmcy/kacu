@@ -392,7 +392,8 @@ func TestAFailedWriteKeepsTheArchive(t *testing.T) {
 	b.list("a.txt")
 	b.must(pw+"\n"+pw+"\n", "lock", "-y")
 	before, _ := os.ReadFile(filepath.Join(b.vault, "vault.tar.enc"))
-	os.MkdirAll(filepath.Join(b.vault, "vault.tar.enc.part"), 0o700) // the part file cannot be written
+	beforeReplace = func() error { return errors.New("the disk is full") }
+	defer func() { beforeReplace = func() error { return nil } }()
 	src := filepath.Join(t.TempDir(), "x.txt")
 	os.WriteFile(src, []byte("x"), 0o600)
 	if code := b.run(pw+"\n", "add", src, "-y"); code != 1 {
@@ -404,6 +405,161 @@ func TestAFailedWriteKeepsTheArchive(t *testing.T) {
 	}
 	if s := b.state(); s.Files != 1 {
 		t.Fatalf("the list changed: %d", s.Files)
+	}
+	left, _ := filepath.Glob(filepath.Join(b.vault, ".vault.tar.enc.kacu-*"))
+	if len(left) > 0 {
+		t.Fatalf("a temporary file stayed: %v", left)
+	}
+}
+
+func TestUnlockNeverWritesOverAFileCalledNamePart(t *testing.T) {
+	b := newBox(t)
+	b.write("a", "alpha")
+	b.write("a.part", "original part")
+	b.list("a", "a.part")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	b.must(pw+"\n", "unlock", "-y")
+	b.write("a.part", "edited part")
+	os.Remove(filepath.Join(b.ws, "a"))
+	b.must(pw+"\n", "unlock", "-y")
+	got, _ := os.ReadFile(filepath.Join(b.ws, "a.part"))
+	a, _ := os.ReadFile(filepath.Join(b.ws, "a"))
+	if string(got) != "edited part" || string(a) != "alpha" {
+		t.Fatalf("a.part %q, a %q", got, a)
+	}
+}
+
+func TestNamesThatAreOneFileOnWindowsAreRefused(t *testing.T) {
+	for _, bad := range []string{"x.", "x ", "dir./y", "CON", "nul.txt", "com1", "a<b", "a?b"} {
+		if _, err := cleanMember(bad); err == nil {
+			t.Errorf("%q was taken", bad)
+		}
+	}
+	b := newBox(t)
+	one, two := filepath.Join(t.TempDir(), "Foo.txt"), filepath.Join(t.TempDir(), "foo.txt")
+	os.WriteFile(one, []byte("first"), 0o600)
+	os.WriteFile(two, []byte("second"), 0o600)
+	b.must("", "add", one, "-y")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	if code := b.run(pw+"\n", "add", two, "-y"); code != 1 || !strings.Contains(b.lastErr, "same file on Windows") {
+		t.Fatalf("a name differing only in case was taken: %d %s", code, b.lastErr)
+	}
+}
+
+func TestTheVaultMayNotBeInItsWorkspace(t *testing.T) {
+	root := t.TempDir()
+	var out, errOut bytes.Buffer
+	noTerm := func(string) (string, error) { return "", errors.New("no terminal") }
+	code := run([]string{"--vault", filepath.Join(root, "v"), "init", "--workspace", root, "-y"}, strings.NewReader(""), &out, &errOut, noTerm)
+	if code != 1 || !strings.Contains(errOut.String(), "inside the workspace") || fileExists(filepath.Join(root, "v", configName)) {
+		t.Fatalf("%d %s", code, errOut.String())
+	}
+}
+
+func TestAddRefusesAStrayFileInTheWorkspace(t *testing.T) {
+	b := newBox(t)
+	b.write("a.txt", "alpha")
+	b.list("a.txt")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	b.write("kacu-added/x.txt", "stray")
+	src := filepath.Join(t.TempDir(), "x.txt")
+	os.WriteFile(src, []byte("the real one"), 0o600)
+	if code := b.run(pw+"\n", "add", src, "-y"); code != 1 || !strings.Contains(b.lastErr, "workspace already") {
+		t.Fatalf("%d %s", code, b.lastErr)
+	}
+}
+
+func TestPlanWithYesChangesNothing(t *testing.T) {
+	b := newBox(t)
+	src := filepath.Join(t.TempDir(), "x.txt")
+	os.WriteFile(src, []byte("x"), 0o600)
+	if code := b.run("", "add", src, "-n", "-y"); code != 0 || fileExists(filepath.Join(b.ws, "kacu-added", "x.txt")) {
+		t.Fatalf("-n -y changed something: %d", code)
+	}
+	root := t.TempDir()
+	var out, errOut bytes.Buffer
+	noTerm := func(string) (string, error) { return "", errors.New("no terminal") }
+	if code := run([]string{"--vault", filepath.Join(root, "v"), "init", "--workspace", filepath.Join(root, "w"), "-n"}, strings.NewReader(""), &out, &errOut, noTerm); code != 0 || fileExists(filepath.Join(root, "v")) {
+		t.Fatalf("init -n: %d", code)
+	}
+}
+
+func TestTheListKeepsCommentsAndBlankLines(t *testing.T) {
+	b := newBox(t)
+	b.write("a.txt", "alpha")
+	b.write("b.txt", "bravo")
+	os.WriteFile(filepath.Join(b.vault, "list.txt"), []byte("# my notes\r\n\r\na.txt\r\nb.txt\r\n"), 0o600)
+	src := filepath.Join(t.TempDir(), "c.txt")
+	os.WriteFile(src, []byte("c"), 0o600)
+	b.must("", "add", src, "-y")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	b.must(pw+"\n", "remove", "b.txt", "-y")
+	got, _ := os.ReadFile(filepath.Join(b.vault, "list.txt"))
+	if string(got) != "# my notes\r\n\r\na.txt\r\nkacu-added/c.txt\r\n" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestLockLeavesNoEmptyFolderNames(t *testing.T) {
+	b := newBox(t)
+	dir := filepath.Join(t.TempDir(), "certs")
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o700)
+	os.WriteFile(filepath.Join(dir, "sub", "c.pem"), []byte("c"), 0o600)
+	b.must("", "add", dir, "-y")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	if fileExists(filepath.Join(b.ws, "kacu-added")) {
+		t.Fatal("folder names stayed in the workspace")
+	}
+}
+
+func TestDoubleDashAndJSONOnAUsageError(t *testing.T) {
+	var out, errOut bytes.Buffer
+	noTerm := func(string) (string, error) { return "", errors.New("no terminal") }
+	if code := run([]string{"--bogus", "-o", "json"}, strings.NewReader(""), &out, &errOut, noTerm); code != exitUsage || !strings.Contains(out.String(), `"exit": 2`) {
+		t.Fatalf("%d %q", code, out.String())
+	}
+	b := newBox(t)
+	dash := filepath.Join(t.TempDir(), "-dash.txt")
+	os.WriteFile(dash, []byte("d"), 0o600)
+	wd, _ := os.Getwd()
+	os.Chdir(filepath.Dir(dash))
+	defer os.Chdir(wd)
+	b.must("", "add", "-y", "--", "-dash.txt")
+	if !fileExists(filepath.Join(b.ws, "kacu-added", "-dash.txt")) {
+		t.Fatal("a name starting with - was not taken after --")
+	}
+}
+
+func TestALinkedFolderIsNotFollowed(t *testing.T) {
+	b := newBox(t)
+	b.write("a.txt", "alpha")
+	b.list("a.txt", "kacu-added/x.txt")
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(b.ws, "kacu-added")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	os.WriteFile(filepath.Join(outside, "x.txt"), []byte("outside"), 0o600)
+	if code := b.run(pw+"\n"+pw+"\n", "lock", "-y"); code != 1 || !strings.Contains(b.lastErr, "link") {
+		t.Fatalf("lock went through a link: %d %s", code, b.lastErr)
+	}
+	if !fileExists(filepath.Join(outside, "x.txt")) {
+		t.Fatal("a file outside the workspace was removed")
+	}
+}
+
+func TestAMissingArchiveWithItsPreviousOneIsNamed(t *testing.T) {
+	b := newBox(t)
+	b.write("a.txt", "alpha")
+	b.list("a.txt")
+	b.must(pw+"\n"+pw+"\n", "lock", "-y")
+	b.must(pw+"\n", "unlock", "-y")
+	b.must(pw+"\n", "lock", "-y")
+	os.Rename(filepath.Join(b.vault, "vault.tar.enc"), filepath.Join(b.vault, "elsewhere.enc"))
+	if s := b.state(); s.State != "missing" || !strings.Contains(s.Next, "rename it back") {
+		t.Fatalf("%+v", s)
+	}
+	if code := b.run(pw+"\n", "unlock", "-y"); code != 1 || !strings.Contains(b.lastErr, "rename it back") {
+		t.Fatalf("%d %s", code, b.lastErr)
 	}
 }
 

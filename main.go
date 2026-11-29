@@ -71,8 +71,9 @@ const usage = `kacu: a folder's files encrypted behind a password only you know.
 
 Options: --vault DIR (or KACU_VAULT; else the current folder), -o json,
 --password-stdin (one password a line: current, then new and new again
-where asked), -n shows the plan, -y does it. A change without -y shows its
-plan and exits 3. Exit codes: 0 done, 1 failed, 2 usage, 3 needs -y.
+where asked), -n shows the plan (also with -y), -y does it. A change without
+-y shows its plan and exits 3. Exit codes: 0 done, 1 failed, 2 usage, 3
+needs -y. After -- every word is a name, even one starting with -.
 
 init also takes --archive NAME, --list NAME, --added FOLDER and --iter N to
 take over an existing archive. RECOVERY.txt in the vault says how to open
@@ -92,10 +93,30 @@ func parseArgs(args []string) (options, error) {
 		*i++
 		return args[*i], nil
 	}
+	// -o json holds for a usage error too, wherever it stands.
+	for i, a := range args {
+		if a == "--" {
+			break
+		}
+		if (a == "-o" || a == "--output") && i+1 < len(args) && args[i+1] == "json" {
+			o.json = true
+		}
+	}
+	names := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		var err error
+		if names {
+			if o.cmd == "" {
+				o.cmd = a
+			} else {
+				o.args = append(o.args, a)
+			}
+			continue
+		}
 		switch a {
+		case "--":
+			names = true
 		case "-y", "--yes":
 			o.yes = true
 		case "-n", "--plan":
@@ -177,7 +198,7 @@ func dispatch(o options, stdin io.Reader, term func(string) (string, error)) (re
 		return result{Action: "version", Done: true, Summary: "kacu " + version}, nil
 	case "init":
 		r, err := initVault(o)
-		if err == nil && !o.yes {
+		if err == nil && !o.yes && !o.plan {
 			err = errApproval
 		}
 		return r, err
@@ -201,7 +222,7 @@ func dispatch(o options, stdin io.Reader, term func(string) (string, error)) (re
 		}
 		return nil
 	}
-	if changes[o.cmd] && !o.yes {
+	if changes[o.cmd] && (!o.yes || o.plan) {
 		r, err := plan(o, v, need)
 		if err == nil && !o.plan {
 			err = errApproval
