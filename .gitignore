@@ -1,0 +1,14 @@
+# Built programs
+/kacu
+/kacu.exe
+/gui/kacu.exe
+/dist/
+# Half-written files and local state
+*.part
+*.prev
+.env
+.env.*
+.claude/
+.codex/
+AGENTS.md
+*.log

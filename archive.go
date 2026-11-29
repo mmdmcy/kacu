@@ -1,0 +1,175 @@
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+	"time"
+)
+
+// manifestName is the last member of every archive KACU writes: each file's
+// SHA-256 in sha256sum's format, so a damaged or altered file is found when
+// the vault is opened, by KACU or by hand (sha256sum -c KACU-MANIFEST.sha256).
+const manifestName = "KACU-MANIFEST.sha256"
+
+type entry struct {
+	Name    string
+	Data    []byte
+	ModTime time.Time
+}
+
+func (e entry) sum() [32]byte { return sha256.Sum256(e.Data) }
+
+// cleanMember checks a name inside the vault (a list line or a tar member):
+// a relative path with forward slashes that stays inside the workspace.
+func cleanMember(name string) (string, error) {
+	n := strings.TrimPrefix(name, "./")
+	bad := func(why string) (string, error) {
+		return "", fmt.Errorf("%q is not a name KACU takes: %s", name, why)
+	}
+	if n == "" {
+		return bad("empty")
+	}
+	if strings.HasPrefix(n, "/") || strings.Contains(n, ":") {
+		return bad("an absolute path")
+	}
+	if strings.Contains(n, `\`) {
+		return bad(`written with \ (KACU writes / between folders)`)
+	}
+	for _, r := range n {
+		if r < 0x20 || r == 0x7f {
+			return bad("a control character")
+		}
+	}
+	for _, part := range strings.Split(n, "/") {
+		if part == "" || part == "." || part == ".." {
+			return bad("a folder part that is empty, . or ..")
+		}
+	}
+	if n == manifestName {
+		return bad("the name of KACU's own manifest")
+	}
+	return path.Clean(n), nil
+}
+
+func packTar(entries []entry) ([]byte, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	var manifest strings.Builder
+	newest := time.Unix(0, 0)
+	for _, e := range entries {
+		fmt.Fprintf(&manifest, "%x  %s\n", e.sum(), e.Name)
+		if e.ModTime.After(newest) {
+			newest = e.ModTime
+		}
+		if err := writeMember(tw, e.Name, e.Data, e.ModTime); err != nil {
+			return nil, err
+		}
+	}
+	if err := writeMember(tw, manifestName, []byte(manifest.String()), newest); err != nil {
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeMember(tw *tar.Writer, name string, data []byte, mod time.Time) error {
+	hdr := &tar.Header{Name: name, Mode: 0o600, Size: int64(len(data)), ModTime: mod, Typeflag: tar.TypeReg}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
+	return err
+}
+
+// unpackTar reads every plain file. A name that comes twice (KACU 1 could
+// append one) keeps its last copy, as tar does. With a manifest, every file
+// must match it.
+func unpackTar(data []byte) ([]entry, bool, error) {
+	tr := tar.NewReader(bytes.NewReader(data))
+	var out []entry
+	index := map[string]int{}
+	var manifest []byte
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false, errBadPassword
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			continue
+		case tar.TypeReg, '\x00':
+		default:
+			return nil, false, fmt.Errorf("the archive holds %q, which is not a plain file", hdr.Name)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, false, errBadPassword
+		}
+		if strings.TrimPrefix(hdr.Name, "./") == manifestName {
+			manifest, found = body, true
+			continue
+		}
+		name, err := cleanMember(hdr.Name)
+		if err != nil {
+			return nil, false, fmt.Errorf("the archive holds an unsafe name: %w", err)
+		}
+		e := entry{Name: name, Data: body, ModTime: hdr.ModTime}
+		if i, ok := index[name]; ok {
+			out[i] = e
+		} else {
+			index[name] = len(out)
+			out = append(out, e)
+		}
+	}
+	if found {
+		if err := checkManifest(manifest, out); err != nil {
+			return nil, true, err
+		}
+	}
+	return out, found, nil
+}
+
+func checkManifest(manifest []byte, entries []entry) error {
+	want := map[string]string{}
+	sc := bufio.NewScanner(bytes.NewReader(manifest))
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			continue
+		}
+		sum, name, ok := strings.Cut(line, "  ")
+		if !ok || len(sum) != 64 {
+			return fmt.Errorf("the archive's manifest is damaged: %q", line)
+		}
+		want[name] = sum
+	}
+	for _, e := range entries {
+		s := e.sum()
+		sum, ok := want[e.Name]
+		if !ok {
+			return fmt.Errorf("the archive holds %s, which its manifest does not name: altered or damaged", e.Name)
+		}
+		if sum != hex.EncodeToString(s[:]) {
+			return fmt.Errorf("%s does not match the archive's manifest: altered or damaged", e.Name)
+		}
+		delete(want, e.Name)
+	}
+	for name := range want {
+		return fmt.Errorf("the archive's manifest names %s, which is missing: altered or damaged", name)
+	}
+	return nil
+}
