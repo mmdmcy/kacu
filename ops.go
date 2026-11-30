@@ -52,7 +52,21 @@ func newPassword(ask askFunc, first string) (string, error) {
 	return pws[0], nil
 }
 
+// needArchive says why there is nothing to open, before a password is asked.
+func (v vault) needArchive() error {
+	if fileExists(v.archivePath()) {
+		return nil
+	}
+	if fileExists(v.prevPath()) {
+		return v.lostArchive()
+	}
+	return errors.New("there is no archive yet, so nothing is locked; the first kacu lock makes it and sets the password")
+}
+
 func (v vault) currentPassword(ask askFunc) (string, []entry, bool, error) {
+	if err := v.needArchive(); err != nil {
+		return "", nil, false, err
+	}
 	pws, err := ask("password: ")
 	if err != nil {
 		return "", nil, false, err
@@ -544,7 +558,10 @@ func (v vault) get(name, to string, ask askFunc) (result, error) {
 	if err != nil {
 		return r, err
 	}
-	if fi, err := os.Stat(dest); err == nil && fi.IsDir() {
+	// Like cp: into a folder that exists, or one named with a trailing
+	// separator (made if missing); otherwise PATH is the file's own name.
+	folder := strings.HasSuffix(to, "/") || strings.HasSuffix(to, string(filepath.Separator))
+	if fi, err := os.Stat(dest); err == nil && fi.IsDir() || folder {
 		dest = filepath.Join(dest, path.Base(clean))
 	}
 	if fileExists(dest) {
@@ -631,8 +648,8 @@ func (v vault) remove(name string, ask askFunc) (result, error) {
 
 func (v vault) passwd(ask askFunc) (result, error) {
 	r := result{Action: "passwd"}
-	if !fileExists(v.archivePath()) {
-		return r, errors.New("there is no archive yet; the first kacu lock sets the password")
+	if err := v.needArchive(); err != nil {
+		return r, err
 	}
 	pws, err := ask("current password: ", "new password: ", "the same again: ")
 	if err != nil {

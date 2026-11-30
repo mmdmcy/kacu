@@ -351,6 +351,16 @@ func TestGetRemoveAndPasswd(t *testing.T) {
 	if code := b.run(pw+"\n", "get", "b.txt", "--to", out, "-y"); code != 1 {
 		t.Fatal("get wrote over a file")
 	}
+	newDir := filepath.Join(t.TempDir(), "new") + string(filepath.Separator)
+	b.must(pw+"\n", "get", "b.txt", "--to", newDir, "-y")
+	if got, _ := os.ReadFile(filepath.Join(newDir, "b.txt")); string(got) != "bravo" {
+		t.Fatalf("a trailing separator did not mean a folder: %q", got)
+	}
+	named := filepath.Join(t.TempDir(), "copy.txt")
+	b.must(pw+"\n", "get", "b.txt", "--to", named, "-y")
+	if got, _ := os.ReadFile(named); string(got) != "bravo" {
+		t.Fatalf("PATH was not the file's name: %q", got)
+	}
 	b.must(pw+"\n", "remove", "b.txt", "-y")
 	if got := strings.Join(b.members(), " "); got != "a.txt" {
 		t.Fatal(got)
@@ -579,5 +589,17 @@ func TestConfigParsing(t *testing.T) {
 	var back config
 	if err := parseConfig(round.text(), &back); err != nil || back.Workspace != round.Workspace {
 		t.Fatalf("%v %q", err, back.Workspace)
+	}
+}
+
+func TestNothingToOpenSaysSoBeforeAskingAPassword(t *testing.T) {
+	b := newBox(t)
+	b.write("a.txt", "alpha")
+	b.list("a.txt")
+	for _, cmd := range [][]string{{"unlock", "-y"}, {"list"}, {"get", "a.txt", "--to", t.TempDir(), "-y"}, {"passwd", "-y"}} {
+		// No password lines on stdin: a prompt would fail with another message.
+		if code := b.run("", cmd...); code != 1 || !strings.Contains(b.lastErr, "no archive yet") {
+			t.Fatalf("%v: %d %s", cmd, code, b.lastErr)
+		}
 	}
 }

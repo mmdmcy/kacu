@@ -44,6 +44,9 @@ kacu passwd -y
 kacu backup -y
 ```
 
+`get --to` takes a folder (one that exists, or a path ending in `/` or `\`,
+made if missing) or the new file's own name, like `cp`.
+
 The password is asked on the terminal without echo. A program hands it over
 with `--password-stdin`: one password per line, never on the command line.
 For `passwd` that is the current password, then the new one twice.
