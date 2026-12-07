@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -33,29 +34,70 @@ func sameDir(a, b string) bool {
 	return a == b
 }
 
-// knownVaults are the folders in vaults.txt, in its order; none when it is
-// missing.
-func knownVaults() ([]string, error) {
+// shareOrDevice: on Windows a path that starts with two slashes, either way
+// round, is a share on another computer (\\host\share, //host/share) or a
+// device path (\\?\, \\.\). Opening a share sends the Windows sign-in's hash
+// to that computer, so kacu never reaches one from vaults.txt or KACU_VAULT.
+func shareOrDevice(p string) bool {
+	slash := func(c byte) bool { return c == '\\' || c == '/' }
+	return runtime.GOOS == "windows" && len(p) >= 2 && slash(p[0]) && slash(p[1])
+}
+
+const whyShare = `a share or device path (\\host\share, \\?\, \\.\), which kacu does not open from its list or KACU_VAULT`
+
+// skippedLine is a line of vaults.txt that names no folder kacu reads.
+type skippedLine struct {
+	line      int
+	text, why string
+}
+
+// vaultLine is a line of vaults.txt as kacu reads it: the folder it names,
+// or "" for a blank line or a comment.
+func vaultLine(raw string) string {
+	line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+	if strings.HasPrefix(line, "#") {
+		return ""
+	}
+	return line
+}
+
+// readVaults is the folders in vaults.txt, in its order, and the lines it
+// skipped: a share or device path, or a path that is not a full one (it
+// would be read against whatever folder kacu runs in). None when the file
+// is missing.
+func readVaults() ([]string, []skippedLine, error) {
 	p, err := vaultsFile()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []string
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	var skipped []skippedLine
+	for i, raw := range strings.Split(string(data), "\n") {
+		line := vaultLine(raw)
+		switch {
+		case line == "":
+		case shareOrDevice(line):
+			skipped = append(skipped, skippedLine{i + 1, line, whyShare})
+		case !filepath.IsAbs(line):
+			skipped = append(skipped, skippedLine{i + 1, line, "not a full path"})
+		default:
+			out = appendDir(out, line)
 		}
-		out = appendDir(out, line)
 	}
-	return out, nil
+	return out, skipped, nil
+}
+
+// knownVaults are the folders in vaults.txt kacu reads.
+func knownVaults() ([]string, error) {
+	dirs, _, err := readVaults()
+	return dirs, err
 }
 
 func appendDir(list []string, dir string) []string {
@@ -67,8 +109,23 @@ func appendDir(list []string, dir string) []string {
 	return append(list, dir)
 }
 
-// writeVaults writes the list of known vaults.
-func writeVaults(dirs []string) error {
+// rawVaults is vaults.txt as it is, and the line end it uses.
+func rawVaults(p string) (string, string, error) {
+	data, err := os.ReadFile(p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", "", err
+	}
+	nl := "\n"
+	if bytes.Contains(data, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+	return string(data), nl, nil
+}
+
+// addVault puts dir on a line of its own at the end of vaults.txt; every
+// line before it, comments and blank lines too, stays as it is. A new file
+// starts with a comment saying what it is.
+func addVault(dir string) error {
 	p, err := vaultsFile()
 	if err != nil {
 		return err
@@ -76,24 +133,52 @@ func writeVaults(dirs []string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	text := "# The vaults kacu knows here, one folder a line (kacu vaults add DIR -y, kacu vaults forget DIR -y).\n"
-	for _, d := range dirs {
-		text += d + "\n"
+	raw, nl, err := rawVaults(p)
+	if err != nil {
+		return err
 	}
-	return writeAtomic(p, []byte(text))
+	if raw == "" {
+		raw = "# The vaults kacu knows here, one folder a line (kacu vaults add DIR -y, kacu vaults forget DIR -y)." + nl
+	} else if !strings.HasSuffix(raw, "\n") {
+		raw += nl
+	}
+	return writeAtomic(p, []byte(raw+dir+nl))
+}
+
+// dropVaults takes the lines that drop says yes to out of vaults.txt, and
+// nothing else.
+func dropVaults(drop func(line string) bool) error {
+	p, err := vaultsFile()
+	if err != nil {
+		return err
+	}
+	raw, _, err := rawVaults(p)
+	if err != nil {
+		return err
+	}
+	var keep []string
+	for _, line := range strings.SplitAfter(raw, "\n") {
+		if l := vaultLine(strings.TrimSuffix(line, "\n")); l != "" && drop(l) {
+			continue
+		}
+		keep = append(keep, line)
+	}
+	return writeAtomic(p, []byte(strings.Join(keep, "")))
 }
 
 // rememberVault adds dir to the known vaults; true when it was not known yet.
 func rememberVault(dir string) (bool, error) {
+	if shareOrDevice(dir) {
+		return false, errors.New(whyShare)
+	}
 	known, err := knownVaults()
 	if err != nil {
 		return false, err
 	}
-	more := appendDir(known, dir)
-	if len(more) == len(known) {
+	if len(appendDir(known, dir)) == len(known) {
 		return false, nil
 	}
-	return true, writeVaults(more)
+	return true, addVault(dir)
 }
 
 // vaults: kacu vaults lists the known vaults; kacu vaults add DIR -y and
@@ -104,9 +189,12 @@ func vaults(o options) (result, error) {
 	if err != nil {
 		return r, err
 	}
-	known, err := knownVaults()
+	known, skipped, err := readVaults()
 	if err != nil {
 		return r, err
+	}
+	for _, s := range skipped {
+		r.Notes = append(r.Notes, skippedNote(p, s))
 	}
 	if len(o.args) == 0 {
 		r.Done, r.Known = true, known
@@ -119,28 +207,47 @@ func vaults(o options) (result, error) {
 	if len(o.args) != 2 || (o.args[0] != "add" && o.args[0] != "forget") {
 		return r, usageError("kacu vaults [add DIR | forget DIR] -y")
 	}
-	dir, err := filepath.Abs(o.args[1])
+	arg := o.args[1]
+	if o.args[0] == "add" && shareOrDevice(arg) {
+		return r, fmt.Errorf("%s is %s", arg, whyShare)
+	}
+	dir, err := filepath.Abs(arg)
 	if err != nil {
 		return r, err
 	}
 	r.Action = "vaults " + o.args[0]
 	var next []string
+	changed := false
+	var write func() error
 	switch o.args[0] {
 	case "add":
+		if shareOrDevice(dir) {
+			return r, fmt.Errorf("%s is %s", dir, whyShare)
+		}
 		if _, err := loadConfig(dir); err != nil {
 			return r, err
 		}
 		next = appendDir(known, dir)
+		changed = len(next) != len(known)
+		write = func() error { return addVault(dir) }
 		r.Summary = "remember the vault " + dir + " in " + p
 	case "forget":
+		// A skipped line goes as it is written too: forget is how it leaves.
+		match := func(line string) bool { return sameDir(line, dir) || sameDir(line, arg) }
 		for _, d := range known {
-			if !sameDir(d, dir) {
+			if match(d) {
+				changed = true
+			} else {
 				next = append(next, d)
 			}
 		}
+		for _, s := range skipped {
+			changed = changed || match(s.text)
+		}
+		write = func() error { return dropVaults(match) }
 		r.Summary = "forget the vault " + dir + " in " + p + " (the vault itself stays as it is)"
 	}
-	if len(next) == len(known) {
+	if !changed {
 		r.Done, r.Known = true, known
 		r.Summary = "nothing to change: " + dir + " is already "
 		if o.args[0] == "add" {
@@ -157,7 +264,7 @@ func vaults(o options) (result, error) {
 		}
 		return r, errApproval
 	}
-	if err := writeVaults(next); err != nil {
+	if err := write(); err != nil {
 		return r, err
 	}
 	r.Done, r.Known = true, next
@@ -189,12 +296,27 @@ func health(o options) (result, error) {
 	if o.vault != "" {
 		dirs = []string{o.vault}
 	} else {
-		known, err := knownVaults()
+		p, err := vaultsFile()
+		if err != nil {
+			return result{Action: "health"}, err
+		}
+		known, skipped, err := readVaults()
 		if err != nil {
 			return result{Action: "health"}, err
 		}
 		dirs = known
-		if env := os.Getenv("KACU_VAULT"); env != "" {
+		for _, s := range skipped {
+			r.Findings = append(r.Findings, finding{Code: "skipped", Severity: "warn", Subject: p,
+				Title:  fmt.Sprintf("%s line %d was skipped: %s", p, s.line, s.why),
+				Detail: fmt.Sprintf("the line reads %q", s.text),
+				Fix:    "kacu vaults forget " + quoteArg(s.text) + " -y, or take the line out of " + p})
+		}
+		if env := os.Getenv("KACU_VAULT"); shareOrDevice(env) {
+			r.Findings = append(r.Findings, finding{Code: "skipped", Severity: "warn", Subject: "KACU_VAULT",
+				Title:  "KACU_VAULT was skipped: " + whyShare,
+				Detail: fmt.Sprintf("KACU_VAULT reads %q", env),
+				Fix:    "set KACU_VAULT to a folder on this computer, or unset it"})
+		} else if env != "" {
 			dirs = appendDir(dirs, env)
 		}
 	}
@@ -213,7 +335,7 @@ func health(o options) (result, error) {
 		}
 		if err != nil {
 			r.Findings = append(r.Findings, finding{Code: "unreadable", Severity: "warn", Subject: d,
-				Title: "the vault " + d + " cannot be read", Detail: err.Error(),
+				Title: "the vault " + d + " cannot be read", Detail: healthDetail(err),
 				Fix: "kacu status --vault " + quoteArg(d) + "; kacu vaults forget " + quoteArg(d) + " -y if it is gone for good"})
 		}
 	}
@@ -225,6 +347,28 @@ func health(o options) (result, error) {
 	}
 	r.Detail = r.Summary
 	return r, nil
+}
+
+// healthDetail is why a vault could not be read, without a name from its
+// list: a bad list line is said by its number. The other errors health can
+// meet name the vault's own folders and settings only; a name error that
+// still gets here is said without its name.
+func healthDetail(err error) string {
+	var le *listError
+	if errors.As(err, &le) {
+		return le.safe()
+	}
+	var ne *nameError
+	var fe *foldError
+	if errors.As(err, &ne) || errors.As(err, &fe) {
+		return "a name in the vault is not one KACU takes (kacu status --vault DIR says which)"
+	}
+	return err.Error()
+}
+
+// skippedNote says a skipped vaults.txt line in one line.
+func skippedNote(p string, s skippedLine) string {
+	return fmt.Sprintf("%s line %d was skipped: %s (it reads %q)", p, s.line, s.why, s.text)
 }
 
 // vaultHealth is one vault's status, without the names of its files, and

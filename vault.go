@@ -2,9 +2,9 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -94,19 +94,63 @@ func (v vault) backupState() string {
 		return "nothing yet"
 	}
 	copyPath := filepath.Join(v.c.path(v.c.Backup), filepath.Base(v.archivePath()))
-	a, err1 := os.ReadFile(v.archivePath())
-	b, err2 := os.ReadFile(copyPath)
-	switch {
-	case err1 != nil:
-		return "unreadable"
-	case errors.Is(err2, fs.ErrNotExist):
+	if _, err := os.Stat(copyPath); errors.Is(err, fs.ErrNotExist) {
 		return "missing: kacu backup -y"
-	case err2 != nil:
+	}
+	same, err := sameFile(v.archivePath(), copyPath)
+	switch {
+	case err != nil:
 		return "unreadable"
-	case sha256.Sum256(a) == sha256.Sum256(b):
+	case same:
 		return "same"
 	}
 	return "differs: kacu backup -y"
+}
+
+// sameFile compares two files by size, then a piece at a time, so neither
+// is read into memory whole.
+func sameFile(a, b string) (bool, error) {
+	fa, err := os.Open(a)
+	if err != nil {
+		return false, err
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false, err
+	}
+	defer fb.Close()
+	sa, err := fa.Stat()
+	if err != nil {
+		return false, err
+	}
+	sb, err := fb.Stat()
+	if err != nil {
+		return false, err
+	}
+	if sa.Size() != sb.Size() {
+		return false, nil
+	}
+	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		na, errA := io.ReadFull(fa, bufA)
+		nb, errB := io.ReadFull(fb, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		endA := errors.Is(errA, io.EOF) || errors.Is(errA, io.ErrUnexpectedEOF)
+		endB := errors.Is(errB, io.EOF) || errors.Is(errB, io.ErrUnexpectedEOF)
+		switch {
+		case errA != nil && !endA:
+			return false, errA
+		case errB != nil && !endB:
+			return false, errB
+		case endA != endB:
+			return false, nil
+		case endA:
+			return true, nil
+		}
+	}
 }
 
 func listName(raw string) (string, bool, error) {
@@ -132,7 +176,7 @@ func (v vault) readList() ([]string, error) {
 	for i, raw := range strings.Split(string(data), "\n") {
 		name, ok, err := listName(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%s line %d: %w", v.listPath(), i+1, err)
+			return nil, &listError{v.listPath(), i + 1, err}
 		}
 		if ok && !seen[name] {
 			seen[name] = true
@@ -140,9 +184,40 @@ func (v vault) readList() ([]string, error) {
 		}
 	}
 	if err := sameOnWindows(out); err != nil {
-		return nil, fmt.Errorf("%s: %w", v.listPath(), err)
+		return nil, &listError{v.listPath(), 0, err}
 	}
 	return out, nil
+}
+
+// listError is a list that cannot be read: a bad line (line > 0), or two
+// names that would be one file on Windows (line 0). Error names what is in
+// the line, for the person at the vault; safe does not, for kacu health,
+// whose findings leave the screen (JSON, a monitoring tool).
+type listError struct {
+	path string
+	line int
+	err  error
+}
+
+func (e *listError) Error() string {
+	if e.line == 0 {
+		return fmt.Sprintf("%s: %v", e.path, e.err)
+	}
+	return fmt.Sprintf("%s line %d: %v", e.path, e.line, e.err)
+}
+
+func (e *listError) Unwrap() error { return e.err }
+
+func (e *listError) safe() string {
+	if e.line == 0 {
+		return e.path + " names two files that would be one on Windows; rename one"
+	}
+	s := fmt.Sprintf("%s line %d is not a valid name", e.path, e.line)
+	var ne *nameError
+	if errors.As(e.err, &ne) {
+		s += ": " + ne.why
+	}
+	return s
 }
 
 // rawList is the list file as it is, and the line end it uses.

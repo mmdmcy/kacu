@@ -102,7 +102,15 @@ line, in your config folder (`%APPDATA%\kacu` on Windows, `~/.config/kacu`
 on Linux, `~/Library/Application Support/kacu` on a Mac). A vault made
 before goes in with `kacu vaults add DIR -y`; `kacu vaults forget DIR -y`
 takes one off the list and leaves the vault as it is. `kacu vaults` lists
-them.
+them. Both change only the line they add or take out: comments and blank
+lines you put in `vaults.txt` stay.
+
+A line must be a full path to a folder on this computer. A relative path is
+skipped, and so, on Windows, is a share or device path (`\\host\share`,
+`//host/share`, `\\?\`, `\\.\`), in `vaults.txt` and in `KACU_VAULT`:
+opening a share sends your Windows sign-in's hash to that computer.
+`kacu vaults add` refuses one; `kacu vaults forget LINE -y` takes a skipped
+line out.
 
 `kacu health` reads every known vault (and `KACU_VAULT`, or only the one
 `--vault` names) without a password, and reports what needs a look:
@@ -112,7 +120,8 @@ them.
 | `open` | warn | the vault is open or partly open: files are plain in the workspace |
 | `missing` | critical | the archive is gone, or listed files are neither plain nor in an archive |
 | `backup` | warn | the backup folder's copy is missing, differs from the archive, or cannot be read |
-| `unreadable` | warn | the vault's folder or settings cannot be read |
+| `unreadable` | warn | the vault's folder, settings or list cannot be read (a bad list line is named by its number) |
+| `skipped` | warn | a `vaults.txt` line or `KACU_VAULT` was not read: a relative path, or a share or device path on Windows |
 
 With `-o json` each finding has `code`, `severity`, `subject` (the vault's
 folder), `title`, `detail` and `fix`, beside each vault's status. A finding

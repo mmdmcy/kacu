@@ -49,7 +49,13 @@ func loadConfig(dir string) (config, error) {
 		return c, fmt.Errorf("%s names no iterations (the PBKDF2 rounds the archive was made with)", configName)
 	}
 	if _, err := cleanMember(c.Added); err != nil {
-		return c, fmt.Errorf("%s: added: %w", configName, err)
+		// Not quoted: kacu health shows this, and the folder is in the workspace.
+		why := "not a name KACU takes"
+		var ne *nameError
+		if errors.As(err, &ne) {
+			why += ": " + ne.why
+		}
+		return c, fmt.Errorf("%s: added is %s", configName, why)
 	}
 	for _, name := range []string{c.Archive, c.List} {
 		if name == "" {

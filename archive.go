@@ -27,12 +27,20 @@ type entry struct {
 
 func (e entry) sum() [32]byte { return sha256.Sum256(e.Data) }
 
+// nameError is a name KACU does not take. Its Error quotes the name, for the
+// person at the vault; why says what is wrong without it.
+type nameError struct{ name, why string }
+
+func (e *nameError) Error() string {
+	return fmt.Sprintf("%q is not a name KACU takes: %s", e.name, e.why)
+}
+
 // cleanMember checks a name inside the vault (a list line or a tar member):
 // a relative path with forward slashes that stays inside the workspace.
 func cleanMember(name string) (string, error) {
 	n := strings.TrimPrefix(name, "./")
 	bad := func(why string) (string, error) {
-		return "", fmt.Errorf("%q is not a name KACU takes: %s", name, why)
+		return "", &nameError{name, why}
 	}
 	if n == "" {
 		return bad("empty")
@@ -84,12 +92,20 @@ func reservedName(s string) bool {
 // there, so a vault never holds both.
 func fold(name string) string { return strings.ToLower(name) }
 
+// foldError is two names that would be one file on Windows; its Error names
+// both.
+type foldError struct{ a, b string }
+
+func (e *foldError) Error() string {
+	return fmt.Sprintf("%s and %s would be the same file on Windows; rename one", e.a, e.b)
+}
+
 // sameOnWindows says which two names would be one file on Windows.
 func sameOnWindows(names []string) error {
 	seen := map[string]string{}
 	for _, n := range names {
 		if other, ok := seen[fold(n)]; ok && other != n {
-			return fmt.Errorf("%s and %s would be the same file on Windows; rename one", other, n)
+			return &foldError{other, n}
 		}
 		seen[fold(n)] = n
 	}

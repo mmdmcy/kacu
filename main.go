@@ -40,14 +40,17 @@ type options struct {
 	iter      int
 }
 
-func (o options) vaultDir() string {
+func (o options) vaultDir() (string, error) {
 	if o.vault != "" {
-		return o.vault
+		return o.vault, nil
 	}
 	if env := os.Getenv("KACU_VAULT"); env != "" {
-		return env
+		if shareOrDevice(env) {
+			return "", fmt.Errorf("KACU_VAULT %q was skipped: %s; set it to a folder on this computer, or name one with --vault DIR", env, whyShare)
+		}
+		return env, nil
 	}
-	return "."
+	return ".", nil
 }
 
 type usageError string
@@ -217,7 +220,10 @@ func dispatch(o options, stdin io.Reader, term func(string) (string, error)) (re
 	if _, ok := changes[o.cmd]; !ok && o.cmd != "status" && o.cmd != "list" {
 		return result{}, usageError("unknown command " + o.cmd + " (kacu help)")
 	}
-	dir, err := filepath.Abs(o.vaultDir())
+	dir, err := o.vaultDir()
+	if err == nil {
+		dir, err = filepath.Abs(dir)
+	}
 	if err != nil {
 		return result{Action: o.cmd}, err
 	}

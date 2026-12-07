@@ -699,7 +699,10 @@ func (v vault) backup() (result, error) {
 
 func initVault(o options) (result, error) {
 	r := result{Action: "init"}
-	dir, err := filepath.Abs(o.vaultDir())
+	dir, err := o.vaultDir()
+	if err == nil {
+		dir, err = filepath.Abs(dir)
+	}
 	if err != nil {
 		return r, err
 	}
@@ -751,7 +754,9 @@ func initVault(o options) (result, error) {
 	r.Done = true
 	r.Summary = "made the vault " + dir + " (kacu add FILE -y, then kacu lock -y)"
 	// kacu health reads the vaults kacu knows: the new one is one of them.
-	if _, err := rememberVault(dir); err != nil {
+	if shareOrDevice(dir) {
+		r.Notes = append(r.Notes, "not remembered for kacu health: "+dir+" is "+whyShare)
+	} else if _, err := rememberVault(dir); err != nil {
 		r.Notes = append(r.Notes, "not remembered for kacu health ("+err.Error()+"): kacu vaults add "+quoteArg(dir)+" -y")
 	}
 	return r, nil
