@@ -22,6 +22,12 @@ type result struct {
 	Backup  string       `json:"backup,omitempty"`
 	Members []memberInfo `json:"members,omitempty"`
 	Status  *Status      `json:"status,omitempty"`
+	// Known: kacu vaults' folders. Detail, Findings and Vaults: kacu
+	// health's (each vault's status without the names of its files).
+	Known    []string  `json:"known,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+	Findings []finding `json:"findings,omitempty"`
+	Vaults   []Status  `json:"vaults,omitempty"`
 }
 
 type memberInfo struct {
@@ -729,7 +735,7 @@ func initVault(o options) (result, error) {
 	if err := c.checkPlaces(); err != nil {
 		return r, err
 	}
-	r.Summary = fmt.Sprintf("make the vault %s: workspace %s, archive %s", dir, c.Workspace, c.path(c.Archive))
+	r.Summary = fmt.Sprintf("make the vault %s: workspace %s, archive %s; kacu remembers it for kacu health", dir, c.Workspace, c.path(c.Archive))
 	if !o.yes || o.plan {
 		return r, nil
 	}
@@ -744,5 +750,9 @@ func initVault(o options) (result, error) {
 	}
 	r.Done = true
 	r.Summary = "made the vault " + dir + " (kacu add FILE -y, then kacu lock -y)"
+	// kacu health reads the vaults kacu knows: the new one is one of them.
+	if _, err := rememberVault(dir); err != nil {
+		r.Notes = append(r.Notes, "not remembered for kacu health ("+err.Error()+"): kacu vaults add "+quoteArg(dir)+" -y")
+	}
 	return r, nil
 }

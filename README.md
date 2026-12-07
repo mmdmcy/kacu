@@ -42,6 +42,7 @@ kacu list
 kacu remove kacu-added/old.txt -y
 kacu passwd -y
 kacu backup -y
+kacu health                         # every vault known here, no password
 ```
 
 `get --to` takes a folder (one that exists, or a path ending in `/` or `\`,
@@ -93,6 +94,31 @@ copy is left alone and named, and the next `lock` keeps the workspace copy.
 `backup` in `kacu.toml` names a folder that gets a copy of the archive and
 `RECOVERY.txt` after every change. The list never goes there, because it
 names what is inside.
+
+### The vaults kacu knows, and their health
+
+`kacu init -y` remembers the vault it makes in `vaults.txt`, one folder a
+line, in your config folder (`%APPDATA%\kacu` on Windows, `~/.config/kacu`
+on Linux, `~/Library/Application Support/kacu` on a Mac). A vault made
+before goes in with `kacu vaults add DIR -y`; `kacu vaults forget DIR -y`
+takes one off the list and leaves the vault as it is. `kacu vaults` lists
+them.
+
+`kacu health` reads every known vault (and `KACU_VAULT`, or only the one
+`--vault` names) without a password, and reports what needs a look:
+
+| Code | Severity | When |
+|---|---|---|
+| `open` | warn | the vault is open or partly open: files are plain in the workspace |
+| `missing` | critical | the archive is gone, or listed files are neither plain nor in an archive |
+| `backup` | warn | the backup folder's copy is missing, differs from the archive, or cannot be read |
+| `unreadable` | warn | the vault's folder or settings cannot be read |
+
+With `-o json` each finding has `code`, `severity`, `subject` (the vault's
+folder), `title`, `detail` and `fix`, beside each vault's status. A finding
+names a vault's folder and counts its files; it never names a file in it.
+It exits 0 when it could look, whatever it found, so a monitoring tool can
+run it on a schedule.
 
 ### On Windows
 

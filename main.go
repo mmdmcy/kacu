@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const version = "2.0.0"
+const version = "2.1.0"
 
 const (
 	exitOK      = 0
@@ -68,6 +68,10 @@ const usage = `kacu: a folder's files encrypted behind a password only you know.
   kacu passwd -y                   change the password
   kacu backup -y                   copy the archive to the backup folder now
   kacu init --workspace DIR [--backup DIR] -y   make a vault in --vault DIR
+  kacu vaults                      the vaults kacu knows here (init adds each)
+  kacu vaults add DIR -y           remember a vault made before (forget DIR -y)
+  kacu health                      every known vault: open, lost, or its backup
+                                   copy not its archive, as findings (no password)
 
 Options: --vault DIR (or KACU_VAULT; else the current folder), -o json,
 --password-stdin (one password a line: current, then new and new again
@@ -202,6 +206,13 @@ func dispatch(o options, stdin io.Reader, term func(string) (string, error)) (re
 			err = errApproval
 		}
 		return r, err
+	case "vaults":
+		return vaults(o)
+	case "health":
+		if len(o.args) != 0 {
+			return result{Action: "health"}, usageError("kacu health takes no names")
+		}
+		return health(o)
 	}
 	if _, ok := changes[o.cmd]; !ok && o.cmd != "status" && o.cmd != "list" {
 		return result{}, usageError("unknown command " + o.cmd + " (kacu help)")
@@ -338,6 +349,16 @@ func report(o options, stdout, stderr io.Writer, r result, err error) int {
 	}
 	if r.Backup != "" {
 		fmt.Fprintln(stdout, "backup copy: "+r.Backup)
+	}
+	for _, k := range r.Known {
+		fmt.Fprintln(stdout, "  "+k)
+	}
+	for _, f := range r.Findings {
+		fmt.Fprintf(stdout, "%s: %s\n", f.Severity, f.Title)
+		if f.Detail != "" {
+			fmt.Fprintln(stdout, "  "+f.Detail)
+		}
+		fmt.Fprintln(stdout, "  fix: "+f.Fix)
 	}
 	for _, n := range r.Notes {
 		fmt.Fprintln(stdout, "note: "+n)
